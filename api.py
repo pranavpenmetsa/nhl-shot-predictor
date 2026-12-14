@@ -1,9 +1,8 @@
-import joblib
 import sqlite3
+import time
 import pandas as pd
-import numpy as np
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -18,8 +17,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 3. load model
-model = joblib.load("model.pkl")
+# 3. load model lazily so endpoints that don't need it (e.g. /search)
+#    don't pay the xgboost/sklearn import cost on a cold start
+_model = None
+
+def get_model():
+    global _model
+    if _model is None:
+        import joblib
+        _model = joblib.load("model.pkl")
+    return _model
+
+# cached NHL leaderboard used by /search (survives across warm invocations)
+LEADERS_URL = "https://api-web.nhle.com/v1/skater-stats-leaders/20242025/2?categories=goals&limit=100"
+LEADERS_TTL = 60 * 60  # 1 hour
+_leaders_cache = {"players": None, "fetched_at": 0.0}
+
+async def get_leaders():
+    now = time.time()
+    if _leaders_cache["players"] is not None and now - _leaders_cache["fetched_at"] < LEADERS_TTL:
+        return _leaders_cache["players"]
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            res = await client.get(LEADERS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        res.raise_for_status()
+    except httpx.HTTPError:
+        # fall back to stale data if we have it
+        return _leaders_cache["players"] or []
+    players = [
+        {
+            "id": p["id"],
+            "name": f"{p['firstName']['default']} {p['lastName']['default']}",
+            "team": p["teamAbbrev"],
+            "position": p["position"],
+            "headshot": p["headshot"],
+        }
+        for p in res.json().get("goals", [])
+    ]
+    _leaders_cache["players"] = players
+    _leaders_cache["fetched_at"] = now
+    return players
 
 # 4. define request model
 class PredictionRequest(BaseModel):
@@ -33,27 +70,12 @@ def root():
     return {"message": "NHL Shot Predictor API"}
 
 @app.get("/search/{query}")
-async def search(query: str):
-    async with httpx.AsyncClient() as client:
-        res = await client.get(
-            f"https://api-web.nhle.com/v1/skater-stats-leaders/20242025/2?categories=goals&limit=100",
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
-        if res.status_code != 200:
-            return []
-        data = res.json()
-        players = []
-        for p in data.get("goals", []):
-            full_name = f"{p['firstName']['default']} {p['lastName']['default']}"
-            if query.lower() in full_name.lower():
-                players.append({
-                    "id": p["id"],
-                    "name": full_name,
-                    "team": p["teamAbbrev"],
-                    "position": p["position"],
-                    "headshot": p["headshot"]
-                })
-        return players[:5]
+async def search(query: str, response: Response):
+    q = query.lower()
+    players = [p for p in await get_leaders() if q in p["name"].lower()]
+    # let Vercel's edge CDN cache identical searches
+    response.headers["Cache-Control"] = "public, s-maxage=3600, stale-while-revalidate=86400"
+    return players[:5]
 
 @app.get("/teams")
 def teams():
@@ -147,7 +169,7 @@ def predict(request: PredictionRequest):
         "is_forward": 1
     }])
 
-    prediction = model.predict(features)[0]
+    prediction = get_model().predict(features)[0]
 
     return {
         "player_id": request.player_id,
